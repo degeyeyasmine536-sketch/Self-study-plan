@@ -1,0 +1,919 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>StudyFlow - 个人自学时间规划工具</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <script src="https://unpkg.com/lunar-javascript/lunar.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/idb-keyval@6/dist/umd.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Segoe+UI:wght@400;600;700&display=swap');
+        body { background-color: #F3F2F1; color: #323130; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+        .ms-card { background: white; border: 1px solid #EDEBE9; box-shadow: 0 0.3px 0.9px rgba(0,0,0,0.1), 0 1.6px 3.6px rgba(0,0,0,0.1); border-radius: 4px; }
+        .calendar-cell { min-height: 80px; transition: background 0.1s; cursor: pointer; border-right: 1px solid #EDEBE9; border-bottom: 1px solid #EDEBE9; }
+        .calendar-cell:hover { background-color: #F3F2F1; }
+        .calendar-cell.active { background-color: #E1DFDD; outline: 2px solid #0078D4; z-index: 10; }
+        .is-weekend { background-color: #FAF9F8; color: #D13438; }
+        .is-skipped { background-color: #F3F2F1; opacity: 0.7; border-top: 2px dashed #D13438; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .dragging { opacity: 0.4; background-color: #E1DFDD; }
+        .drag-over { border-top: 2px solid #0078D4; }
+        /* 避免文本选中影响拖拽 */
+        .prevent-select { -webkit-user-select: none; -moz-user-select: none; user-select: none; }
+    </style>
+</head>
+<body class="antialiased">
+    <div id="app" class="flex flex-col h-screen overflow-hidden prevent-select" v-cloak>
+        <header class="bg-white border-b border-gray-300 px-6 py-2 flex items-center justify-between shadow-sm z-10 shrink-0">
+            <div class="flex items-center space-x-4">
+                <span class="font-bold text-xl text-blue-700 mr-4 cursor-pointer" @click="showDonateModal = true" title="点击打赏与关注">StudyFlow</span>
+                <div class="flex space-x-1 no-scrollbar overflow-x-auto max-w-2xl items-center">
+                    <div v-for="(sub, index) in subjects" :key="sub.id" class="flex items-center shrink-0">
+                        <input v-if="editingSubjectIndex === index"
+                               :ref="'editInput' + index"
+                               v-model="sub.name"
+                               @blur="editingSubjectIndex = null"
+                               @keyup.enter="editingSubjectIndex = null"
+                               class="px-3 py-1.5 text-sm border-2 border-blue-500 rounded outline-none w-32 font-semibold text-blue-700 bg-white shadow-sm z-20">
+                        <button v-else
+                                @click="selectOrEditSubject(index)"
+                                :class="['px-4 py-2 text-sm whitespace-nowrap border-b-2 transition-all shrink-0', 
+                                        currentSubIndex === index ? 'border-blue-600 text-blue-600 font-semibold bg-blue-50' : 'border-transparent text-gray-600 hover:bg-gray-100']"
+                                title="点击切换，再次点击重命名">
+                            {{ sub.name }}
+                        </button>
+                    </div>
+                </div>
+                <button @click="addSubject" class="text-blue-600 hover:text-blue-800 text-sm font-medium p-2">+ 新增学科</button>
+            </div>
+            <div class="flex items-center space-x-4">
+                <span v-if="summaryMsg" class="text-xs bg-green-100 text-green-700 px-3 py-1 rounded">{{ summaryMsg }}</span>
+                <button @click="deleteSubject" class="text-xs text-red-500 hover:underline">删除当前学科</button>
+            </div>
+        </header>
+
+        <main class="flex-1 flex overflow-hidden p-4 gap-4 relative bg-[#F3F2F1]">
+            
+            <aside class="w-72 flex flex-col gap-4 overflow-y-auto no-scrollbar shrink-0">
+                <div class="ms-card p-5">
+                    <h3 class="font-bold text-sm mb-4 uppercase text-gray-500 tracking-wider">排课规则设置</h3>
+                    <div class="space-y-4">
+                        <div>
+                            <label class="block text-xs font-semibold mb-2 text-gray-700">每日学习时长：{{ currentSub.dailyLimit }} 分钟</label>
+                            <input type="range" min="30" max="360" step="10" v-model.number="currentSub.dailyLimit" @change="recalculateSchedule" class="w-full accent-blue-600 cursor-pointer">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold mb-2 text-gray-700">开始学习日期</label>
+                            <input type="date" v-model="currentSub.startDate" @change="recalculateSchedule" class="w-full border p-2 text-sm rounded outline-none focus:border-blue-500">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-semibold mb-2 text-gray-700">从该课时开始往后排课</label>
+                            <select v-model="currentSub.startFileId" @change="recalculateSchedule" class="w-full border p-2 text-xs rounded outline-none focus:border-blue-500">
+                                <option :value="null">从第一节课开始</option>
+                                <option v-for="file in currentSub.files" :key="file.id" :value="file.id">{{ file.name }}</option>
+                            </select>
+                        </div>
+                        <div class="space-y-2 border-t pt-3">
+                            <label class="flex items-center text-sm cursor-pointer">
+                                <input type="checkbox" v-model="currentSub.skipSaturday" @change="recalculateSchedule" class="mr-2 w-4 h-4"> 跳过周六
+                            </label>
+                            <label class="flex items-center text-sm cursor-pointer">
+                                <input type="checkbox" v-model="currentSub.skipSunday" @change="recalculateSchedule" class="mr-2 w-4 h-4"> 跳过周日
+                            </label>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="ms-card p-5 flex flex-col min-h-0 flex-1">
+                    <div class="flex justify-between items-center mb-4">
+                        <h3 class="font-bold text-sm uppercase text-gray-500 tracking-wider">课件管理</h3>
+                        <button v-if="currentSub.files.length" @click="clearFiles" class="text-xs text-red-500 hover:text-red-700">清空</button>
+                    </div>
+                    <div class="border-2 border-dashed border-gray-200 rounded-lg p-3 text-center hover:border-blue-400 transition-colors relative mb-2">
+                        <div @click="handleFolderSelect" :class="['cursor-pointer', isLoading ? 'opacity-50' : '']">
+                            <div class="text-blue-600 font-medium text-sm">{{ isLoading ? '读取中...' : '选择文件夹 (需授权)' }}</div>
+                        </div>
+                        <div v-if="isLoading" class="absolute bottom-0 left-0 h-1 bg-blue-500 transition-all duration-300" :style="{ width: loadProgress + '%' }"></div>
+                    </div>
+                    <div class="flex-1 overflow-y-auto">
+                        <div v-for="(file, idx) in currentSub.files" :key="file.id" 
+                            draggable="true" 
+                            @dragstart="dragStart(idx, $event)"
+                            @dragover.prevent
+                            @dragenter.prevent="dragEnter(idx)"
+                            @drop="drop(idx)"
+                            :class="['text-xs py-2 border-b flex justify-between items-center cursor-move group', dragOverIndex === idx ? 'drag-over' : '']">
+                            <div class="flex flex-col flex-1 truncate pr-1">
+                                <span class="truncate" :title="file.name">{{ file.name }}</span>
+                                <span class="text-[10px] text-gray-400">时长: {{ formatTime(file.duration) }}</span>
+                            </div>
+                            <button @click="deleteFile(idx)" class="text-red-400 hover:text-red-600 p-1 opacity-0 group-hover:opacity-100" title="删除">✕</button>
+                        </div>
+                    </div>
+                </div>
+            </aside>
+
+            <section class="flex-1 flex flex-col gap-4 overflow-hidden relative">
+                <!-- 播放器窗口 -->
+                <div v-if="showPlayer" 
+                     class="absolute w-96 bg-black text-white shadow-2xl rounded-lg z-50 overflow-hidden flex flex-col shadow-[0_10px_40px_rgba(0,0,0,0.5)] transition-opacity"
+                     :style="{ top: playerTop + 'px', left: playerLeft + 'px', opacity: playerOpacity }">
+                    <!-- 顶部拖拽条 -->
+                    <div class="flex justify-between items-center p-2 bg-gray-900 border-b border-gray-700 cursor-move"
+                         @mousedown="startDragPlayer">
+                        <span class="text-xs truncate flex-1 pr-2 text-gray-300 select-none">{{ currentPlayingTask?.name }}</span>
+                        <div class="flex gap-2 items-center">
+                            <input type="range" class="w-16 accent-blue-500 cursor-pointer" min="0.2" max="1" step="0.1" v-model="playerOpacity" @mousedown.stop title="调节透明度">
+                            <button @click.stop="togglePiP" class="text-[10px] px-2 py-1 bg-gray-700 rounded hover:bg-gray-600 ml-2">📌 弹出系统级小窗 (脱离网页)</button>
+                            <button @click.stop="closePlayer" class="text-[10px] px-2 py-1 bg-red-600 rounded hover:bg-red-500">✕</button>
+                        </div>
+                    </div>
+                    <video id="main-player" controls autoplay class="w-full bg-black aspect-video outline-none" @dblclick="togglePiP" title="双击视频也可以立刻弹出脱离网页的小窗"></video>
+                </div>
+
+                <div class="ms-card flex flex-col overflow-hidden h-[55%]">
+                    <div class="flex justify-between items-center p-2 bg-gray-50 border-b">
+                        <h2 class="font-bold text-gray-700 text-sm">学习日历 ({{ new Date(referenceDate).getFullYear() }}年{{ new Date(referenceDate).getMonth() + 1 }}月)</h2>
+                        <div class="space-x-2">
+                            <button @click="changeMonth(-1)" class="text-xs px-2 py-1 bg-gray-200 rounded hover:bg-gray-300">上月</button>
+                            <button @click="goToday" class="text-xs px-2 py-1 bg-blue-100 text-blue-700 rounded hover:bg-blue-200">今天</button>
+                            <button @click="changeMonth(1)" class="text-xs px-2 py-1 bg-gray-200 rounded hover:bg-gray-300">下月</button>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-7 bg-gray-100 border-b">
+                        <div v-for="d in ['周日','周一','周二','周三','周四','周五','周六']" class="p-1.5 text-center text-xs font-bold text-gray-600">{{d}}</div>
+                    </div>
+                    <div class="flex-1 overflow-y-auto">
+                        <div class="grid grid-cols-7 border-l">
+                            <div v-for="(day, idx) in calendarDays" :key="idx" 
+                                @click="selectedDate = day.fullDate"
+                                :class="['calendar-cell p-2 flex flex-col', 
+                                        selectedDate === day.fullDate ? 'active' : '',
+                                        day.isWeekend ? 'is-weekend' : '',
+                                        currentSub.skippedDates?.includes(day.fullDate) ? 'is-skipped' : '',
+                                        day.isOtherMonth ? 'opacity-30 bg-gray-50' : '']">
+                                <div class="flex justify-between items-start">
+                                    <span class="text-sm font-semibold" :class="day.isToday ? 'text-white bg-blue-600 rounded-full w-5 h-5 flex items-center justify-center' : ''">{{ day.date }}</span>
+                                    <span class="text-[9px] opacity-70">{{ day.lunarInfo }}</span>
+                                </div>
+                                <div class="mt-1 flex flex-col gap-1 flex-1">
+                                    <div v-if="currentSub.skippedDates?.includes(day.fullDate)" class="text-[10px] text-red-500 font-bold">休假跳过</div>
+                                    <div v-else-if="getTasksForDate(day.fullDate).length > 0" class="w-full">
+                                        <div class="w-full h-1.5 rounded-full bg-blue-400 mb-1"></div>
+                                        <div class="text-[9px] text-gray-600 truncate">{{getTasksForDate(day.fullDate).filter(t=>t.completed).length}} / {{getTasksForDate(day.fullDate).length}} 节课</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="ms-card flex-1 p-5 flex flex-col min-h-0">
+                    <div class="flex justify-between items-center border-b pb-3 mb-3">
+                        <div class="flex items-center gap-4">
+                            <h3 class="font-bold text-sm border-l-4 border-blue-600 pl-3">规划任务：{{ selectedDate }}</h3>
+                            <button @click="skipWholeDay" v-if="!currentSub.skippedDates?.includes(selectedDate)" class="text-[10px] bg-red-50 text-red-600 border border-red-200 px-2 py-1 rounded hover:bg-red-100 transition-colors">
+                                跳过本日 (整体顺延)
+                            </button>
+                            <button @click="cancelSkipDay" v-else class="text-[10px] bg-gray-200 text-gray-700 px-2 py-1 rounded hover:bg-gray-300">
+                                撤销本日跳过
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="flex-1 overflow-y-auto no-scrollbar pb-2">
+                        <div v-if="getTasksForDate(selectedDate).filter(t => !t.completed).length === 0 && !currentSub.skippedDates?.includes(selectedDate)" class="text-gray-400 text-sm italic text-center py-4">
+                            所选日期暂无待办任务
+                        </div>
+                        <div v-for="task in getTasksForDate(selectedDate).filter(t => !t.completed)" :key="task.id" class="flex items-center justify-between p-3 mb-2 bg-blue-50 border border-blue-100 rounded group shadow-sm hover:shadow">
+                            <div class="flex items-center flex-1 min-w-0">
+                                <input type="checkbox" v-model="task.completed" @change="completeTask(task)" class="w-4 h-4 mr-3 accent-blue-600 cursor-pointer shrink-0">
+                                <div class="truncate mr-2">
+                                    <div class="text-sm font-medium text-blue-900 truncate" :title="task.name">{{ task.name }}</div>
+                                    <div class="text-[10px] text-blue-600 mt-0.5">时长: {{ formatTime(task.duration) }}</div>
+                                </div>
+                            </div>
+                            <div class="flex gap-2 shrink-0">
+                                <button @click="postponeTask(task, selectedDate)" class="text-[10px] text-orange-600 bg-orange-100 border border-orange-200 px-2 py-1.5 rounded opacity-0 group-hover:opacity-100 transition-opacity hover:bg-orange-200" title="今天不学这个了，将它和后面的课顺延">
+                                    未学习 (顺延)
+                                </button>
+                                <button @click="openVideoAlert(task)" class="text-blue-600 bg-white text-xs font-semibold px-3 py-1.5 border border-blue-200 rounded opacity-0 group-hover:opacity-100 transition-opacity hover:bg-blue-600 hover:text-white">
+                                    ▶ 快捷播放
+                                </button>
+                            </div>
+                        </div>
+
+                        <div v-if="getTasksForDate(selectedDate).filter(t => t.completed).length > 0" class="mt-4 pt-4 border-t border-dashed border-gray-300">
+                            <h4 class="text-[10px] text-gray-400 mb-2 font-bold uppercase tracking-widest">当日已完成列表</h4>
+                            <div v-for="task in getTasksForDate(selectedDate).filter(t => t.completed)" :key="'comp-'+task.id" class="flex items-center justify-between p-2 mb-1 bg-gray-50 rounded group">
+                                <div class="flex items-center flex-1 min-w-0 opacity-60">
+                                    <input type="checkbox" v-model="task.completed" @change="recalculateSchedule" class="w-4 h-4 mr-3 accent-green-600 shrink-0">
+                                    <div class="line-through truncate text-gray-500">
+                                        <div class="text-xs truncate">{{ task.name }}</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <aside class="w-64 flex flex-col gap-4 shrink-0">
+                <div class="ms-card p-5 h-full flex flex-col bg-white">
+                    <div class="border-b pb-3 mb-4">
+                        <h3 class="font-bold text-sm text-gray-800 border-l-4 border-indigo-500 pl-2">全局数据看板</h3>
+                        <p class="text-[10px] text-gray-400 mt-1">实时统计当前学科进度</p>
+                    </div>
+                    
+                    <div class="flex flex-col gap-5">
+                        <div class="bg-indigo-50 p-3 rounded border border-indigo-100">
+                            <div class="text-[10px] text-indigo-500 font-bold mb-1">预计完结日期</div>
+                            <div class="text-lg font-bold text-indigo-900">{{ currentStats.endDate }}</div>
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-3">
+                            <div class="bg-gray-50 p-3 rounded border">
+                                <div class="text-[10px] text-gray-500 font-bold mb-1">总计排课</div>
+                                <div class="text-sm font-bold text-gray-800">{{ currentSub.files.length }} 节</div>
+                            </div>
+                            <div class="bg-blue-50 p-3 rounded border border-blue-100">
+                                <div class="text-[10px] text-blue-500 font-bold mb-1">今日已学</div>
+                                <div class="text-sm font-bold text-blue-800">{{ formatDuration(currentStats.todayMins) }}</div>
+                            </div>
+                        </div>
+
+                        <div class="space-y-4 border-t pt-4">
+                            <div>
+                                <div class="flex justify-between text-[10px] mb-1">
+                                    <span class="text-gray-500 font-bold">学科总时长</span>
+                                    <span class="text-gray-800">{{ formatDuration(currentStats.totalMins) }}</span>
+                                </div>
+                            </div>
+                            <div>
+                                <div class="flex justify-between text-[10px] mb-1">
+                                    <span class="text-green-600 font-bold">累计已学时长</span>
+                                    <span class="text-green-700 font-bold">{{ formatDuration(currentStats.studiedMins) }}</span>
+                                </div>
+                                <div class="w-full bg-gray-200 rounded-full h-1.5">
+                                    <div class="bg-green-500 h-1.5 rounded-full transition-all" :style="{ width: currentStats.progress + '%' }"></div>
+                                </div>
+                            </div>
+                            <div>
+                                <div class="flex justify-between text-[10px] mb-1">
+                                    <span class="text-orange-500 font-bold">剩余未学时长</span>
+                                    <span class="text-orange-700">{{ formatDuration(currentStats.unstudiedMins) }}</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </aside>
+        </main>
+
+        <!-- 打赏/关注模态框 -->
+        <div v-if="showDonateModal" class="fixed inset-0 bg-black bg-opacity-50 z-[100] flex items-center justify-center" @click.self="showDonateModal = false">
+            <div class="bg-white rounded-lg shadow-xl w-96 max-w-[90vw] overflow-hidden flex flex-col">
+                <div class="p-4 border-b flex justify-between items-center bg-gray-50">
+                    <h3 class="font-bold text-gray-800">关注 & 支持</h3>
+                    <button @click="showDonateModal = false" class="text-gray-500 hover:text-red-500 font-bold p-1">✕</button>
+                </div>
+                <div class="p-6 flex flex-col items-center gap-6">
+                    <div class="flex w-full justify-around gap-4 text-center">
+                        <div class="flex flex-col items-center gap-2">
+                            <span class="text-sm font-semibold text-gray-700">扫码关注公众号</span>
+                            <div class="w-32 h-32 border rounded flex items-center justify-center shadow-sm text-gray-400 text-xs overflow-hidden">
+                                <img src="./公众号.png" alt="公众号" class="w-full h-full object-cover">
+                            </div>
+                        </div>
+                        <div class="flex flex-col items-center gap-2">
+                            <span class="text-sm font-semibold text-gray-700">扫码打赏作者</span>
+                            <div class="w-32 h-32 border rounded flex items-center justify-center shadow-sm text-gray-400 text-xs overflow-hidden">
+                                <img src="./打赏.png" alt="打赏" class="w-full h-full object-cover">
+                            </div>
+                        </div>
+                    </div>
+                    <p class="text-xs text-gray-500">感谢您的支持！让 StudyFlow 变得更好。</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // 全局内存池，用于存储拖拽进来的原始 File 对象（实现本地播放）。刷新页面会清空。
+        window.fileRefs = {};
+
+        const { createApp } = Vue;
+
+        createApp({
+            data() {
+                return {
+                    subjects: [],
+                    currentSubIndex: 0,
+                    editingSubjectIndex: null, // 当前正在编辑名称的学科索引
+
+                    referenceDate: '', // 日历面板显示的月份基准
+                    selectedDate: '',  // 任务面板选中的日期
+                    
+                    isLoading: false,
+                    loadProgress: 0,
+                    summaryMsg: '',
+                    
+                    dragIndex: null,
+                    dragOverIndex: null,
+
+                    showPlayer: false,
+                    currentPlayingTask: null,
+                    showDonateModal: false,
+                    playerOpacity: 1,
+                    playerTop: 50,
+                    playerLeft: 50,
+                    isDraggingPlayer: false,
+                    dragOffset: { x: 0, y: 0 },
+                    dirHandle: null,
+                }
+            },
+            computed: {
+                currentSub() {
+                    return this.subjects[this.currentSubIndex] || { name: '', files: [], dailyLimit: 120, skippedDates: [], scheduleMap: {} };
+                },
+                calendarDays() {
+                    const days = [];
+                    // 使用本地时间构造基准月
+                    const refD = this.parseLocalDate(this.referenceDate);
+                    const year = refD.getFullYear();
+                    const month = refD.getMonth();
+                    
+                    const firstDayOfMonth = new Date(year, month, 1);
+                    // getDay: 0是周日，6是周六。如果日历从周日开始，padding直接是 getDay()
+                    const startPadding = firstDayOfMonth.getDay(); 
+                    
+                    const startDate = new Date(year, month, 1 - startPadding);
+                    const actualTodayStr = this.getActualTodayStr();
+
+                    for (let i = 0; i < 42; i++) {
+                        const d = new Date(year, month, 1 - startPadding + i);
+                        const fullDate = this.formatDate(d);
+                        const dayOfWeek = d.getDay();
+                        
+                        // 计算农历
+                        const lunar = Lunar.fromDate(d);
+                        let lunarText = lunar.getDayInChinese();
+                        if (lunarText === '初一') lunarText = lunar.getMonthInChinese() + '月';
+                        if (lunar.getFestivals().length > 0) lunarText = lunar.getFestivals()[0];
+                        if (lunar.getJieQi()) lunarText = lunar.getJieQi();
+
+                        days.push({
+                            date: d.getDate(),
+                            fullDate: fullDate,
+                            isOtherMonth: d.getMonth() !== month,
+                            isWeekend: dayOfWeek === 0 || dayOfWeek === 6,
+                            isToday: fullDate === actualTodayStr,
+                            lunarInfo: lunarText
+                        });
+                    }
+                    return days;
+                },
+                currentStats() {
+                    const sub = this.currentSub;
+                    let total = 0, studied = 0, today = 0;
+                    let endDateStr = '暂无排期';
+
+                    const todayStr = this.getActualTodayStr();
+
+                    if (sub && sub.files) {
+                        sub.files.forEach(f => {
+                            total += f.duration;
+                            if (f.completed) {
+                                studied += f.duration;
+                                if (f.completedDate === todayStr) {
+                                    today += f.duration;
+                                }
+                            }
+                        });
+                    }
+
+                    if (sub && sub.scheduleMap) {
+                        const dates = Object.keys(sub.scheduleMap).sort();
+                        if (dates.length > 0) endDateStr = dates[dates.length - 1];
+                    }
+
+                    const progress = total > 0 ? Math.min(100, Math.floor((studied / total) * 100)) : 0;
+
+                    return {
+                        endDate: endDateStr,
+                        totalMins: total,
+                        studiedMins: studied,
+                        todayMins: today,
+                        unstudiedMins: total - studied,
+                        progress: progress
+                    };
+                }
+            },
+            watch: {
+                subjects: {
+                    handler() {
+                        localStorage.setItem('studyflow_data_v3', JSON.stringify(this.subjects));
+                    },
+                    deep: true
+                }
+            },
+            created() {
+                const today = this.getActualTodayStr();
+                this.referenceDate = today;
+                this.selectedDate = today;
+
+                const saved = localStorage.getItem('studyflow_data_v3');
+                if (saved) {
+                    this.subjects = JSON.parse(saved);
+                    this.subjects.forEach(sub => {
+                        if(!sub.skippedDates) sub.skippedDates = [];
+                        if(!sub.startDate) sub.startDate = today;
+                    });
+                } else {
+                    this.addSubject('默认学科');
+                }
+                // 确保数据初始化后排版正确
+                this.recalculateSchedule();
+            },
+            async mounted() {
+                // 读取缓存的 directoryHandle
+                try {
+                    const handle = await idbKeyval.get('studyflow_dir_handle');
+                    if (handle) {
+                        this.dirHandle = handle;
+                    }
+                } catch(e) {
+                    console.log('Failed to load dirHandle', e);
+                }
+                
+                // 监听全局鼠标和键盘事件
+                document.addEventListener('mousemove', this.onPlayerDrag);
+                document.addEventListener('mouseup', this.stopPlayerDrag);
+                window.addEventListener('keydown', this.handleKeydown);
+            },
+            beforeUnmount() {
+                document.removeEventListener('mousemove', this.onPlayerDrag);
+                document.removeEventListener('mouseup', this.stopPlayerDrag);
+                window.removeEventListener('keydown', this.handleKeydown);
+            },
+            methods: {
+                // --- 播放器UI操控与快捷键 ---
+                startDragPlayer(e) {
+                    this.isDraggingPlayer = true;
+                    this.dragOffset = {
+                        x: e.clientX - this.playerLeft,
+                        y: e.clientY - this.playerTop
+                    };
+                },
+                onPlayerDrag(e) {
+                    if (!this.isDraggingPlayer) return;
+                    e.preventDefault();
+                    this.playerLeft = e.clientX - this.dragOffset.x;
+                    this.playerTop = e.clientY - this.dragOffset.y;
+                },
+                stopPlayerDrag() {
+                    this.isDraggingPlayer = false;
+                },
+                handleKeydown(e) {
+                    if (!this.showPlayer) return;
+                    const videoEl = document.getElementById('main-player');
+                    if (!videoEl) return;
+
+                    switch(e.key) {
+                        case 'ArrowLeft':
+                            videoEl.currentTime = Math.max(0, videoEl.currentTime - 10);
+                            e.preventDefault();
+                            break;
+                        case 'ArrowRight':
+                            videoEl.currentTime = Math.min(videoEl.duration || 0, videoEl.currentTime + 10);
+                            e.preventDefault();
+                            break;
+                        case 'ArrowUp':
+                            videoEl.volume = Math.min(1, videoEl.volume + 0.1);
+                            e.preventDefault();
+                            break;
+                        case 'ArrowDown':
+                            videoEl.volume = Math.max(0, videoEl.volume - 0.1);
+                            e.preventDefault();
+                            break;
+                    }
+                },
+                // --- 日期底层工具（消除时区影响） ---
+                getActualTodayStr() {
+                    return this.formatDate(new Date());
+                },
+                formatDate(dateObj) {
+                    const y = dateObj.getFullYear();
+                    const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+                    const d = String(dateObj.getDate()).padStart(2, '0');
+                    return `${y}-${m}-${d}`;
+                },
+                parseLocalDate(dateStr) {
+                    if (!dateStr) return new Date();
+                    const parts = dateStr.split('-');
+                    if (parts.length === 3) {
+                        return new Date(parts[0], parts[1] - 1, parts[2]);
+                    }
+                    return new Date();
+                },
+                changeMonth(offset) {
+                    const d = this.parseLocalDate(this.referenceDate);
+                    d.setMonth(d.getMonth() + offset);
+                    this.referenceDate = this.formatDate(d);
+                },
+                goToday() {
+                    const today = this.getActualTodayStr();
+                    this.referenceDate = today;
+                    this.selectedDate = today;
+                },
+
+                // --- 学科与文件操作 ---
+                addSubject(name = '') {
+                    const subName = typeof name === 'string' && name ? name : `新学科 ${this.subjects.length + 1}`;
+                    this.subjects.push({
+                        id: Date.now(),
+                        name: subName,
+                        dailyLimit: 120,
+                        startDate: this.getActualTodayStr(),
+                        skipSaturday: true,
+                        skipSunday: true,
+                        startFileId: null,
+                        skippedDates: [],
+                        files: [],
+                        scheduleMap: {}
+                    });
+                    this.currentSubIndex = this.subjects.length - 1;
+                    if (typeof name !== 'string' || !name) {
+                        this.editingSubjectIndex = this.currentSubIndex;
+                        this.focusEditInput(this.currentSubIndex);
+                    }
+                },
+                selectOrEditSubject(index) {
+                    if (this.currentSubIndex === index) {
+                        this.editingSubjectIndex = index;
+                        this.focusEditInput(index);
+                    } else {
+                        this.currentSubIndex = index;
+                        this.showPlayer = false;
+                        // 切换学科时切回今天
+                        this.selectedDate = this.getActualTodayStr();
+                    }
+                },
+                focusEditInput(index) {
+                    this.$nextTick(() => {
+                        const el = this.$refs['editInput' + index];
+                        if (el && el[0]) el[0].focus();
+                    });
+                },
+                deleteSubject() {
+                    if (confirm('确定删除该学科及其所有规划吗？')) {
+                        this.subjects.splice(this.currentSubIndex, 1);
+                        if (this.subjects.length === 0) this.addSubject('默认学科');
+                        this.currentSubIndex = 0;
+                    }
+                },
+                clearFiles() {
+                    if (confirm('确定清空该学科所有导入的课件吗？排期和完成状态将被重置。')) {
+                        this.currentSub.files = [];
+                        this.recalculateSchedule();
+                    }
+                },
+                deleteFile(index) {
+                    this.currentSub.files.splice(index, 1);
+                    this.recalculateSchedule();
+                },
+
+                // --- 拖拽排序 ---
+                dragStart(index, event) {
+                    this.dragIndex = index;
+                    event.dataTransfer.effectAllowed = 'move';
+                },
+                dragEnter(index) {
+                    this.dragOverIndex = index;
+                },
+                drop(index) {
+                    if (this.dragIndex !== null && this.dragIndex !== index) {
+                        const file = this.currentSub.files.splice(this.dragIndex, 1)[0];
+                        this.currentSub.files.splice(index, 0, file);
+                        this.recalculateSchedule();
+                    }
+                    this.dragIndex = null;
+                    this.dragOverIndex = null;
+                },
+
+                // --- 文件读取 (File System Access API) ---
+                async handleFolderSelect() {
+                    try {
+                        const dirHandle = await window.showDirectoryPicker();
+                        this.dirHandle = dirHandle;
+                        await idbKeyval.set('studyflow_dir_handle', dirHandle);
+
+                        this.isLoading = true;
+                        this.loadProgress = 0;
+                        this.summaryMsg = '';
+
+                        const files = []; // { file, relativePath }
+                        await this.recursivelyCollectVideos(dirHandle, '', files);
+
+                        if (!files.length) {
+                            this.isLoading = false;
+                            alert('该文件夹下没有找到支持的视频文件。');
+                            return;
+                        }
+
+                        const parsedFiles = [];
+                        let totalMins = 0;
+
+                        for (let i = 0; i < files.length; i++) {
+                            const fEntry = files[i];
+                            const fileObj = fEntry.file;
+                            const duration = await this.getVideoDuration(fileObj);
+                            const fileId = Math.random().toString(36).substr(2, 9);
+                            
+                            window.fileRefs[fileObj.name] = fileObj;
+
+                            parsedFiles.push({
+                                id: fileId,
+                                filepath: fEntry.relativePath,
+                                name: fileObj.name,
+                                duration: duration,
+                                completed: false,
+                                completedDate: null,
+                                postponedDates: [],
+                                plannedDate: null
+                            });
+                            totalMins += duration;
+                            this.loadProgress = Math.floor(((i + 1) / files.length) * 100);
+                        }
+
+                        parsedFiles.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN', {numeric: true}));
+                        this.currentSub.files = [...this.currentSub.files, ...parsedFiles];
+                        this.recalculateSchedule();
+                        
+                        this.isLoading = false;
+                        this.summaryMsg = `新增 ${files.length} 个文件，时长 ${this.formatDuration(totalMins)}。`;
+                        setTimeout(() => this.summaryMsg = '', 5000);
+
+                    } catch (error) {
+                        console.error(error);
+                        this.isLoading = false;
+                    }
+                },
+                async recursivelyCollectVideos(dirHandle, path, resultArray) {
+                    for await (const entry of dirHandle.values()) {
+                        if (entry.kind === 'file') {
+                            const file = await entry.getFile();
+                            if (file.type.startsWith('video/') || file.name.endsWith('.mp4') || file.name.endsWith('.mkv')) {
+                                resultArray.push({ file: file, relativePath: path + file.name });
+                            }
+                        } else if (entry.kind === 'directory') {
+                            await this.recursivelyCollectVideos(entry, path + entry.name + '/', resultArray);
+                        }
+                    }
+                },
+                getVideoDuration(file) {
+                    return new Promise((resolve) => {
+                        const video = document.createElement('video');
+                        video.preload = 'metadata';
+                        const url = URL.createObjectURL(file);
+                        video.src = url;
+                        video.onloadedmetadata = () => {
+                            URL.revokeObjectURL(url);
+                            resolve(Math.floor(video.duration / 60) || 1);
+                        };
+                        video.onerror = () => {
+                            URL.revokeObjectURL(url);
+                            resolve(10); // 出错默认给个容错时长
+                        }
+                    });
+                },
+
+                // --- 核心排期算法重写 (动态贪婪填补) ---
+                recalculateSchedule() {
+                    const sub = this.currentSub;
+                    if (!sub.files || !sub.files.length) {
+                        sub.scheduleMap = {};
+                        return;
+                    }
+
+                    const newMap = {};
+                    let startIndex = 0;
+                    if (sub.startFileId) {
+                        const idx = sub.files.findIndex(f => f.id === sub.startFileId);
+                        if (idx > -1) startIndex = idx;
+                    }
+
+                    // 1. 将所有已完成任务固定放入它们完成时的日期，并计算今天的已用额度
+                    const todayStr = this.getActualTodayStr();
+                    let todayUsedMins = 0;
+
+                    sub.files.forEach(task => {
+                        if (task.completed && task.completedDate) {
+                            if (!newMap[task.completedDate]) newMap[task.completedDate] = [];
+                            newMap[task.completedDate].push(task);
+                            if (task.completedDate === todayStr) {
+                                todayUsedMins += task.duration;
+                            }
+                        }
+                    });
+
+                    // 2. 动态顺延：只为 [未完成] 的任务排期
+                    const startD = this.parseLocalDate(sub.startDate);
+                    const todayD = this.parseLocalDate(todayStr);
+                    let currentDate = startD > todayD ? startD : todayD;
+                    let dailyRemaining = sub.dailyLimit;
+                    
+                    if (this.formatDate(currentDate) === todayStr) {
+                        dailyRemaining = Math.max(0, sub.dailyLimit - todayUsedMins);
+                    }
+
+                    // 预分配数组跟踪每日新排入量（不含已完成任务），用于兜底至少排入一节课
+                    const planTracker = {};
+
+                    for (let i = startIndex; i < sub.files.length; ) {
+                        const task = sub.files[i];
+                        if (task.completed && task.completedDate) {
+                            i++; // 已经处理过了，不再参与动态分配
+                            continue;
+                        }
+
+                        const dateStr = this.formatDate(currentDate);
+                        const dayOfWeek = currentDate.getDay();
+
+                        const isSat = dayOfWeek === 6;
+                        const isSun = dayOfWeek === 0;
+                        const isSkippedGlobally = sub.skippedDates?.includes(dateStr);
+                        const isPostponedLocally = task.postponedDates?.includes(dateStr);
+
+                        if ((sub.skipSaturday && isSat) || (sub.skipSunday && isSun) || isSkippedGlobally || isPostponedLocally) {
+                            currentDate.setDate(currentDate.getDate() + 1);
+                            dailyRemaining = sub.dailyLimit;
+                            continue;
+                        }
+
+                        if (!planTracker[dateStr]) planTracker[dateStr] = 0;
+
+                        // 当日尚未排任何一节新任务 或者 剩余额度足以容纳当前任务
+                        if (planTracker[dateStr] === 0 || dailyRemaining - task.duration >= 0) {
+                            task.plannedDate = dateStr;
+                            if (!newMap[dateStr]) newMap[dateStr] = [];
+                            newMap[dateStr].push(task);
+
+                            planTracker[dateStr]++;
+                            dailyRemaining -= task.duration;
+                            i++; // 安排成功，处理下一个未完成任务
+                        } else {
+                            // 今日新任务容量已满，且已排入至少一节新任务，前往下一天
+                            currentDate.setDate(currentDate.getDate() + 1);
+                            dailyRemaining = sub.dailyLimit;
+                        }
+                    }
+
+                    sub.scheduleMap = newMap;
+                },
+
+                // --- 任务状态操作 ---
+                completeTask(task) {
+                    if (task.completed) {
+                        // 刚被勾选：锁定完成日期为今天
+                        task.completedDate = this.getActualTodayStr();
+                    } else {
+                        // 取消勾选：恢复到 Plan 逻辑
+                        task.completedDate = null;
+                    }
+                    this.recalculateSchedule();
+                },
+                postponeTask(task, dateStr) {
+                    if (!task.postponedDates) task.postponedDates = [];
+                    if (!task.postponedDates.includes(dateStr)) {
+                        task.postponedDates.push(dateStr);
+                        this.recalculateSchedule();
+                    }
+                },
+                skipWholeDay() {
+                    if (!this.currentSub.skippedDates) this.currentSub.skippedDates = [];
+                    if (!this.currentSub.skippedDates.includes(this.selectedDate)) {
+                        this.currentSub.skippedDates.push(this.selectedDate);
+                        this.recalculateSchedule();
+                    }
+                },
+                cancelSkipDay() {
+                    const idx = this.currentSub.skippedDates.indexOf(this.selectedDate);
+                    if (idx > -1) {
+                        this.currentSub.skippedDates.splice(idx, 1);
+                        this.recalculateSchedule();
+                    }
+                },
+
+                // --- UI 渲染辅助 ---
+                getTasksForDate(date) {
+                    const sub = this.currentSub;
+                    if (!sub || !sub.scheduleMap) return [];
+                    return sub.scheduleMap[date] || [];
+                },
+                formatTime(mins) {
+                    if (!mins) return '0min';
+                    const h = Math.floor(mins / 60);
+                    const m = mins % 60;
+                    return h > 0 ? `${h}h ${m}m` : `${m}min`;
+                },
+                formatDuration(mins) {
+                    if (!mins) return '0 分钟';
+                    const h = Math.floor(mins / 60);
+                    const m = mins % 60;
+                    return h > 0 ? `${h} 小时 ${m} 分钟` : `${m} 分钟`;
+                },
+
+                // --- 播放器与回调逻辑 ---
+                async findFileByRelativePath(dirHandle, relativePath) {
+                    const parts = relativePath.split('/');
+                    let currentHandle = dirHandle;
+                    for (let i = 0; i < parts.length - 1; i++) {
+                        currentHandle = await currentHandle.getDirectoryHandle(parts[i]);
+                    }
+                    const fileHandle = await currentHandle.getFileHandle(parts[parts.length - 1]);
+                    return await fileHandle.getFile();
+                },
+                async openVideoAlert(task) {
+                    let fileObj = window.fileRefs[task.name];
+                    
+                    if (!fileObj && this.dirHandle) {
+                        try {
+                            const opts = { mode: 'read' };
+                            if ((await this.dirHandle.queryPermission(opts)) !== 'granted') {
+                                if ((await this.dirHandle.requestPermission(opts)) !== 'granted') {
+                                    throw new Error("User denied permission.");
+                                }
+                            }
+                            fileObj = await this.findFileByRelativePath(this.dirHandle, task.filepath || task.name);
+                            if (fileObj) {
+                                window.fileRefs[task.name] = fileObj;
+                            }
+                        } catch (e) {
+                            console.error(e);
+                        }
+                    }
+
+                    if (!fileObj) {
+                        alert("⚠️ 无法获取本地文件访问权限。\n\n请在左侧【课件管理】重新点击“选择文件夹 (需授权)”授权。\n（重选后排期和打勾状态不会丢失）");
+                        return;
+                    }
+                    
+                    this.currentPlayingTask = task;
+                    this.showPlayer = true;
+                    
+                    this.$nextTick(() => {
+                        const videoEl = document.getElementById('main-player');
+                        if(videoEl) {
+                            const objectUrl = URL.createObjectURL(fileObj);
+                            videoEl.src = objectUrl;
+                            videoEl.play().catch(e => console.log('Auto-play prevented', e));
+                            
+                            // 播放结束后的弹窗与记录逻辑 (问题 6)
+                            videoEl.onended = () => {
+                                URL.revokeObjectURL(objectUrl);
+                                this.closePlayer();
+                                setTimeout(() => {
+                                    if (confirm(`✅ 课时【${task.name}】已播放完毕！\n\n是否标记为已学习，并计入今日学习时长？`)) {
+                                        task.completed = true;
+                                        task.completedDate = this.getActualTodayStr();
+                                        this.recalculateSchedule();
+                                    }
+                                }, 500);
+                            };
+                        }
+                    });
+                },
+                closePlayer() {
+                    const videoEl = document.getElementById('main-player');
+                    if(videoEl) {
+                        videoEl.pause();
+                        videoEl.src = "";
+                        videoEl.onended = null;
+                    }
+                    this.showPlayer = false;
+                    this.currentPlayingTask = null;
+                },
+                async togglePiP() {
+                    const videoEl = document.getElementById('main-player');
+                    if (videoEl && document.pictureInPictureEnabled) {
+                        try {
+                            if (document.pictureInPictureElement !== videoEl) {
+                                await videoEl.requestPictureInPicture();
+                            } else {
+                                await document.exitPictureInPicture();
+                            }
+                        } catch (error) {
+                            console.error("画中画启动失败", error);
+                        }
+                    } else {
+                        alert("您的浏览器不支持画中画功能。");
+                    }
+                }
+            }
+        }).mount('#app');
+    </script>
+</body>
+</html>
